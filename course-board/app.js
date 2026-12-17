@@ -1,0 +1,429 @@
+/* Course concept board: every course of the programme in columns by when you
+   take it (prerequisites, core 1st semester, core 2nd semester, thesis,
+   electives at any time). Searching a concept highlights the courses that
+   teach, apply or require it, and those that use it indirectly; the rest stay
+   on the board in grey. Data: window.KBG_DATA from graph-data.js (written by
+   graph/build_graph.py). Same rules as graph/query.py. */
+(function () {
+  "use strict";
+
+  const D = window.KBG_DATA;
+  const ROLES = ["TEACHES", "APPLIES", "REQUIRES"];
+  const ROLE_TEXT = { TEACHES: "Teaches", APPLIES: "Applies", REQUIRES: "Requires", INDIRECT: "Indirect" };
+  const GROUP_ORDER = ["statistics", "econometrics", "data science", "programming", "mathematics",
+                       "economics", "finance", "research"];
+  const TRACKS = ["Advanced Economics and Finance", "Applied Economics and Finance"];
+  const TRACK_SHORT = { "Advanced Economics and Finance": "Advanced", "Applied Economics and Finance": "Applied" };
+  const DEFAULT_CONCEPT = "inferential_statistics";
+  const SUGGESTIONS = ["inferential_statistics", "time_series", "machine_learning", "corporate_finance",
+                       "r_language", "game_theory"];
+
+  // ------------------------------------------------------------------ indexes
+  const conceptById = new Map(D.concepts.map(c => [c.id, c]));
+  const courseByCode = new Map(D.courses.map(c => [c.code, c]));
+  const children = new Map(), users = new Map();
+  for (const c of D.concepts) {
+    for (const p of c.broader) { if (!children.has(p)) children.set(p, []); children.get(p).push(c.id); }
+    for (const p of c.builds_on) { if (!users.has(p)) users.set(p, []); users.get(p).push(c.id); }
+  }
+  const linksByConcept = new Map(), linksByCourse = new Map();
+  for (const l of D.links) {
+    if (!linksByConcept.has(l.concept)) linksByConcept.set(l.concept, []);
+    linksByConcept.get(l.concept).push(l);
+    if (!linksByCourse.has(l.course)) linksByCourse.set(l.course, []);
+    linksByCourse.get(l.course).push(l);
+  }
+  const leadsTo = new Map();
+  for (const c of D.courses) for (const p of c.prerequisites) {
+    if (!leadsTo.has(p)) leadsTo.set(p, []);
+    leadsTo.get(p).push(c.code);
+  }
+
+  // ------------------------------------------------------------------ helpers
+  function el(tag, props, ...kids) {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(props || {})) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === "class") e.className = v;
+      else if (k === "text") e.textContent = v;
+      else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+      else e.setAttribute(k, v === true ? "" : v);
+    }
+    for (const kid of kids.flat(Infinity)) {
+      if (kid === null || kid === undefined || kid === false) continue;
+      e.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+    }
+    return e;
+  }
+  const label = id => conceptById.get(id).label;
+  const stageLabel = s => D.stages[String(s)] || "";
+  const isMandatory = c => c.type.startsWith("Mandatory");
+  const isCore = c => isMandatory(c) && [1, 2, 4].includes(c.stage) && TRACKS.includes(c.track);
+  const trackShort = c => TRACK_SHORT[c.track] || "";
+
+  // Board columns, in the order a student meets them. Only core courses have
+  // a fixed semester; electives can be taken at different points.
+  const COLUMNS = [
+    { key: "prereq", name: "Prerequisites", sub: "Bachelor or other programme", match: c => c.stage === 0 || c.stage === 9 },
+    { key: "s1", name: "1st semester", sub: "Core courses", core: true, match: c => isCore(c) && c.stage === 1 },
+    { key: "s2", name: "2nd semester", sub: "Core courses", core: true, match: c => isCore(c) && c.stage === 2 },
+    { key: "thesis", name: "Thesis", sub: "Core", core: true, match: c => isCore(c) && c.stage === 4 },
+    { key: "elective", name: "Electives", sub: "Any semester", match: c => !isCore(c) && c.stage !== 0 && c.stage !== 9 },
+  ];
+
+  function narrower(id) {
+    const out = [id], stack = [id];
+    while (stack.length) {
+      for (const ch of children.get(stack.pop()) || []) {
+        if (!out.includes(ch)) { out.push(ch); stack.push(ch); }
+      }
+    }
+    return out;
+  }
+
+  /** Concepts that build on anything in scope (up to 2 steps), with their narrower concepts. */
+  function buildsOnIt(scope, hops = 2) {
+    const found = new Set();
+    let frontier = [...scope];
+    for (let i = 0; i < hops; i++) {
+      const next = [];
+      for (const node of frontier) {
+        for (const u of users.get(node) || []) {
+          if (scope.includes(u) || found.has(u)) continue;
+          for (const c of narrower(u)) {
+            if (!scope.includes(c) && !found.has(c)) { found.add(c); next.push(c); }
+          }
+        }
+      }
+      frontier = next;
+    }
+    return [...found];
+  }
+
+  function courseOk(course, f) {
+    // courses outside both tracks (e.g. bachelor prerequisites) belong to every track
+    if (f.track && course.track && !course.track.startsWith(f.track)) return false;
+    if (f.dept && !course.departments.includes(f.dept)) return false;
+    return true;
+  }
+
+  function whereUsed(conceptId, f) {
+    const scope = narrower(conceptId);
+    const direct = new Map();
+    for (const cid of scope) {
+      for (const l of linksByConcept.get(cid) || []) {
+        const course = courseByCode.get(l.course);
+        if (!course || !courseOk(course, f)) continue;
+        if (!direct.has(l.course)) direct.set(l.course, { roles: {}, evidence: [] });
+        const entry = direct.get(l.course);
+        (entry.roles[l.role] = entry.roles[l.role] || new Set()).add(cid);
+        for (const t of l.evidence) entry.evidence.push({ role: l.role, concept: cid, text: t });
+      }
+    }
+    const indirect = new Map();
+    if (f.indirect) {
+      for (const cid of buildsOnIt(scope)) {
+        for (const l of linksByConcept.get(cid) || []) {
+          const course = courseByCode.get(l.course);
+          if (!course || direct.has(l.course) || !courseOk(course, f)) continue;
+          if (!indirect.has(l.course)) indirect.set(l.course, new Set());
+          indirect.get(l.course).add(cid);
+        }
+      }
+    }
+    return { scope, direct, indirect };
+  }
+
+  function courseCount(conceptId) {
+    return new Set(narrower(conceptId).flatMap(c => (linksByConcept.get(c) || []).map(l => l.course))).size;
+  }
+
+  // ------------------------------------------------------------------ search
+  const names = new Map();
+  for (const c of D.concepts) {
+    names.set(c.label.toLowerCase(), c.id);
+    names.set(c.id.replace(/_/g, " "), c.id);
+    for (const a of c.aliases) if (!names.has(a.toLowerCase())) names.set(a.toLowerCase(), c.id);
+  }
+  function resolve(q) {
+    q = q.trim().toLowerCase();
+    if (!q) return null;
+    if (names.has(q)) return names.get(q);
+    if (names.has(q.replace(/s$/, ""))) return names.get(q.replace(/s$/, ""));
+    const hits = [...names.keys()].filter(k => k.includes(q) || (q.includes(k) && k.length > 3));
+    hits.sort((a, b) => a.length - b.length);
+    return hits.length ? names.get(hits[0]) : null;
+  }
+
+  // ------------------------------------------------------------------ state
+  const $ = id => document.getElementById(id);
+  const state = { concept: null, course: null, panel: null };   // panel: null | "course" | "browse"
+  const filters = () => ({ track: $("track").value, dept: $("dept").value, indirect: $("indirect").checked });
+
+  function writeHash() {
+    const p = new URLSearchParams();
+    p.set("concept", state.concept || "none");   // "none" keeps a cleared board cleared on reload
+    if (state.panel === "course" && state.course) p.set("course", state.course);
+    if (state.panel === "browse") p.set("view", "browse");
+    const f = filters();
+    if (f.track) p.set("track", f.track);
+    if (f.dept) p.set("dept", f.dept);
+    if (!f.indirect) p.set("indirect", "0");
+    if ($("by-track").checked) p.set("bytrack", "1");
+    if ($("hide-unrelated").checked) p.set("hide", "1");
+    const h = "#" + p.toString();
+    if (location.hash !== h) history.replaceState(null, "", h);
+  }
+
+  function readHash() {
+    const p = new URLSearchParams(location.hash.slice(1));
+    $("track").value = p.get("track") || "";
+    $("dept").value = p.get("dept") || "";
+    $("indirect").checked = p.get("indirect") !== "0";
+    $("by-track").checked = p.get("bytrack") === "1";
+    $("hide-unrelated").checked = p.get("hide") === "1";
+    const concept = conceptById.has(p.get("concept")) ? p.get("concept") : (location.hash ? null : DEFAULT_CONCEPT);
+    state.concept = concept;
+    state.course = courseByCode.has(p.get("course")) ? p.get("course") : null;
+    state.panel = state.course ? "course" : p.get("view") === "browse" ? "browse" : null;
+    render();
+  }
+
+  // ------------------------------------------------------------------ rendering
+  function catalogueLink(c, cls, text) {
+    return el("a", { class: cls, href: c.url, target: "_blank", rel: "noopener",
+                     title: "Open in the CBS course catalogue", "aria-label": `${c.title} (${c.code}) in the CBS course catalogue`,
+                     text: (text || c.code) + " ↗" });
+  }
+
+  function badge(role, text, title) {
+    return el("span", { class: "badge " + role, title: title || null, text: text || ROLE_TEXT[role] });
+  }
+
+  function card(c, res, f) {
+    const entry = res && res.direct.get(c.code);
+    const via = res && res.indirect.get(c.code);
+    const status = !res ? "plain" : entry ? "related" : via ? "indirect" : "unrelated";
+    const out = el("li", { class: `card ${status}${isMandatory(c) ? "" : " elective"}${state.course === c.code ? " selected" : ""}`,
+                           "data-code": c.code },
+      el("button", { type: "button", class: "title", text: c.title, onclick: () => openCourse(c.code) }),
+      el("div", { class: "meta" },
+        catalogueLink(c, "code"),
+        el("span", { text: [c.ects ? c.ects + " ECTS" : "", c.start_time, c.departments.join(", ")]
+                              .filter(Boolean).join(" · ") })));
+    if (entry) {
+      out.append(el("div", { class: "badges" }, ROLES.filter(r => entry.roles[r]).map(r =>
+        badge(r, null, [...entry.roles[r]].map(label).join(", ")))));
+      // the parts of the concept this course touches, when the concept has narrower ones
+      const parts = new Set(ROLES.flatMap(r => [...(entry.roles[r] || [])]));
+      if (res.scope.length > 1) out.append(el("div", { class: "meta", text: [...parts].map(label).join(", ") }));
+      const seen = new Set();
+      out.append(el("details", { class: "why" }, el("summary", { text: "Why?" }),
+        el("ul", {}, entry.evidence.filter(e => !seen.has(e.text) && seen.add(e.text)).map(e =>
+          el("li", {}, el("span", { class: "muted", text: `${ROLE_TEXT[e.role]} ${label(e.concept)}: ` }), e.text)))));
+    } else if (via) {
+      out.append(el("div", { class: "badges" }, badge("INDIRECT", "Indirect")),
+                 el("div", { class: "meta", text: "via " + [...via].map(label).join(", ") }));
+    }
+    out.dataset.rank = { related: 0, indirect: 1, plain: 2, unrelated: 3 }[status];
+    return out;
+  }
+
+  function sortCards(cards) {
+    return cards.sort((a, b) => (a.dataset.rank - b.dataset.rank) || a.dataset.code.localeCompare(b.dataset.code));
+  }
+
+  function renderSummary(res) {
+    const box = $("summary");
+    if (!res) {
+      box.replaceChildren(
+        el("p", { class: "count", text: "Pick a concept to highlight the courses that use it. Try: " }),
+        el("div", { class: "chips" }, SUGGESTIONS.filter(id => conceptById.has(id)).map(id =>
+          el("button", { type: "button", class: "chip", text: label(id), onclick: () => selectConcept(id) }))));
+      return;
+    }
+    const count = r => [...res.direct.values()].filter(e => e.roles[r]).length;
+    box.replaceChildren(
+      el("h2", { text: label(state.concept) }),
+      el("span", { class: "count", text: res.direct.size
+        ? `${res.direct.size} courses use it: ${count("TEACHES")} teach it, ${count("APPLIES")} apply it, ` +
+          `${count("REQUIRES")} expect you to know it` + (res.indirect.size ? `; ${res.indirect.size} more use it indirectly.` : ".")
+        : "No course mentions it with the current filters." }),
+      res.scope.length > 1 ? el("p", { class: "includes", text: "Includes " + res.scope.slice(1).map(label).join(", ") }) : null);
+  }
+
+  function renderBoard(res) {
+    const board = $("board"), f = filters();
+    const byTrack = $("by-track").checked;
+    board.classList.toggle("no-concept", !res);
+    board.classList.toggle("hide-unrelated", !!res && $("hide-unrelated").checked);
+    board.replaceChildren();
+    // A track filter removes the other track's core courses; electives (open
+    // to both tracks) and prerequisite courses have no track and stay.
+    const tracks = TRACKS.filter(t => !f.track || t.startsWith(f.track));
+    const inTrack = c => !f.track || !c.track || c.track.startsWith(f.track);
+    const rows = byTrack ? tracks.length : 1;
+
+    COLUMNS.forEach((col, ci) => {
+      const courses = D.courses.filter(c => col.match(c) && inTrack(c));
+      const cards = courses.map(c => card(c, res, f));
+      const hits = cards.filter(x => x.dataset.rank < 2).length;
+      const head = el("div", { class: "col-head" + (col.core ? " core" : ""), style: `grid-column:${ci + 1};grid-row:1` },
+        el("div", { class: "name", text: col.name }),
+        el("div", { class: "sub", text: col.sub }),
+        el("div", { class: "hits", text: res ? `${hits} of ${courses.length} use it` : `${courses.length} courses` }));
+      board.append(head);
+
+      if (col.core && byTrack) {
+        tracks.forEach((track, ri) => {
+          const mine = sortCards(cards.filter(x => courseByCode.get(x.dataset.code).track === track));
+          board.append(el("div", { class: "cell", style: `grid-column:${ci + 1};grid-row:${ri + 2}` },
+            el("div", { class: "track-label", text: TRACK_SHORT[track] + " track" }),
+            el("ul", { class: "cell" }, mine),
+            mine.length ? null : el("div", { class: "empty-cell", text: "No courses" })));
+        });
+      } else {
+        board.append(el("ul", { class: "cell" + (col.core ? "" : " wash"), style: `grid-column:${ci + 1};grid-row:2 / span ${rows}` },
+          sortCards(cards)));
+      }
+    });
+  }
+
+  function renderDetail() {
+    const box = $("detail");
+    const fill = kids => box.replaceChildren(...kids.flat(Infinity).filter(k => k !== null && k !== undefined && k !== false));
+    if (state.panel === "course" && state.course) {
+      box.hidden = false;
+      fill(courseDetail(state.course));
+    } else if (state.panel === "browse") {
+      box.hidden = false;
+      fill(browseDetail());
+    } else {
+      box.hidden = true;
+      box.replaceChildren();
+    }
+  }
+
+  function closeButton() {
+    return el("button", { type: "button", class: "close", "aria-label": "Close", text: "×",
+                          onclick: () => { state.panel = null; state.course = null; render(); } });
+  }
+
+  function courseDetail(code) {
+    const c = courseByCode.get(code);
+    const links = linksByCourse.get(code) || [];
+    const chipsFor = role => {
+      const ids = [...new Set(links.filter(l => l.role === role).map(l => l.concept))]
+        .sort((a, b) => label(a).localeCompare(label(b)));
+      return ids.length
+        ? el("div", { class: "chips" }, ids.map(id => el("button", { type: "button", class: "chip", text: label(id),
+                                                                    onclick: () => selectConcept(id) })))
+        : el("p", { class: "small muted", text: "None found." });
+    };
+    const courseButtons = codes => el("div", { class: "chips" }, codes.map(k => el("button", {
+      type: "button", class: "chip", text: `${courseByCode.get(k).title} (${k})`, onclick: () => openCourse(k) })));
+    return [
+      el("div", { class: "detail-head" },
+        el("div", {},
+          el("h2", { text: c.title }),
+          el("p", { class: "small" }, el("span", { class: "muted", text: c.code + " · " }),
+             catalogueLink(c, "", "Open in the CBS course catalogue"))),
+        closeButton()),
+      el("div", { class: "detail-cols" },
+        el("div", {},
+          el("dl", { class: "facts" },
+            el("dt", { text: "When" }), el("dd", { text: isCore(c) ? stageLabel(c.stage) + " · " + c.start_time
+                                                     : [stageLabel(c.stage), c.start_time].filter(Boolean).join(" · ") }),
+            el("dt", { text: "Type" }), el("dd", { text: c.type }),
+            c.track ? [el("dt", { text: "Track" }), el("dd", { text: c.track })] : null,
+            el("dt", { text: "Department" }), el("dd", { text: c.departments.join(", ") || "–" }),
+            el("dt", { text: "ECTS" }), el("dd", { text: c.ects ?? "–" })),
+          el("h3", { text: "Teaches" }), chipsFor("TEACHES"),
+          el("h3", { text: "Applies" }), chipsFor("APPLIES"),
+          el("h3", { text: "Expects you to know" }), chipsFor("REQUIRES"),
+          c.prerequisites.length ? [el("h3", { text: "Earlier courses named in the prerequisites" }), courseButtons(c.prerequisites)] : null,
+          (leadsTo.get(code) || []).length ? [el("h3", { text: "Later courses that name this one" }), courseButtons(leadsTo.get(code))] : null),
+        el("div", {},
+          el("h3", { text: "Learning objectives" }),
+          el("ol", { class: "objectives" }, c.learning_objectives.map(o => el("li", { text: o }))))),
+    ];
+  }
+
+  function browseDetail() {
+    const groups = new Map();
+    for (const c of D.concepts) {
+      if (!groups.has(c.group)) groups.set(c.group, []);
+      groups.get(c.group).push(c);
+    }
+    const order = [...GROUP_ORDER, ...[...groups.keys()].filter(g => !GROUP_ORDER.includes(g))].filter(g => groups.has(g));
+    return [
+      el("div", { class: "detail-head" },
+        el("div", {}, el("h2", { text: "All concepts" }),
+           el("p", { class: "small muted", text: "Number of courses that mention each concept or a narrower one. Click to highlight them on the board." })),
+        closeButton()),
+      order.map(g => [
+        el("h3", { text: g }),
+        el("div", { class: "chips" }, groups.get(g).sort((a, b) => a.label.localeCompare(b.label)).map(c => {
+          const n = courseCount(c.id);
+          return el("button", { type: "button", class: "chip", disabled: n === 0 ? true : null, onclick: () => selectConcept(c.id) },
+                    c.label, el("span", { class: "n", text: String(n) }));
+        })),
+      ]).flat(),
+    ];
+  }
+
+  function render() {
+    const f = filters();
+    const res = state.concept ? whereUsed(state.concept, f) : null;
+    $("search").value = state.concept ? label(state.concept) : "";
+    renderSummary(res);
+    renderBoard(res);
+    renderDetail();
+    writeHash();
+  }
+
+  // ------------------------------------------------------------------ actions
+  function selectConcept(id) {
+    state.concept = id;
+    if (state.panel === "browse") state.panel = null;
+    render();
+    $("summary").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+  function openCourse(code) {
+    state.course = code; state.panel = "course";
+    render();
+    $("detail").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function init() {
+    $("scope").textContent = `${D.scope.programme} · ${D.scope.volume} course catalogue · ${D.courses.length} courses, ${D.concepts.length} concepts`;
+    const dl = $("concept-list");
+    for (const c of [...D.concepts].sort((a, b) => a.label.localeCompare(b.label))) {
+      if (courseCount(c.id)) dl.append(el("option", { value: c.label }));
+    }
+    const depts = [...new Set(D.courses.flatMap(c => c.departments))].sort();
+    for (const d of depts) $("dept").append(el("option", { value: d, text: d }));
+
+    const run = () => {
+      const q = $("search").value;
+      if (!q.trim()) { state.concept = null; render(); return; }
+      const id = resolve(q);
+      if (id) selectConcept(id);
+      else $("summary").replaceChildren(el("p", { class: "count", text: `No concept matches “${q}”. Try “All concepts”.` }));
+    };
+    $("controls").addEventListener("submit", e => { e.preventDefault(); run(); });
+    $("search").addEventListener("change", run);
+    for (const id of ["track", "dept", "indirect", "by-track", "hide-unrelated"]) $(id).addEventListener("change", render);
+    $("browse").addEventListener("click", () => { state.panel = "browse"; render(); $("detail").scrollIntoView({ behavior: "smooth" }); });
+    $("clear").addEventListener("click", () => { state.concept = null; render(); });
+    window.addEventListener("hashchange", readHash);
+    readHash();
+  }
+
+  if (!D) {
+    document.getElementById("board").textContent =
+      "Missing data: run `python -m graph.build_graph` to create app/graph-data.js.";
+    return;
+  }
+  init();
+})();

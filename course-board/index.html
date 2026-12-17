@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Where is it useful? Course concept board</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="viz-root">
+    <header class="page-header">
+      <h1>Where is it useful?</h1>
+      <p class="subtitle">
+        Search a concept to see which courses teach it, apply it, or expect you to know it.
+        Every course stays on the board; the ones that use the concept are highlighted.
+        <span id="scope"></span>
+      </p>
+    </header>
+
+    <form class="controls" id="controls" autocomplete="off">
+      <label class="control search">
+        <span>Concept</span>
+        <input id="search" type="search" list="concept-list" placeholder="e.g. inferential statistics, time series, R">
+        <datalist id="concept-list"></datalist>
+      </label>
+      <label class="control">
+        <span>Track</span>
+        <select id="track">
+          <option value="">All tracks</option>
+          <option value="Advanced">Advanced Economics and Finance</option>
+          <option value="Applied">Applied Economics and Finance</option>
+        </select>
+      </label>
+      <label class="control">
+        <span>Department</span>
+        <select id="dept"><option value="">All departments</option></select>
+      </label>
+      <div class="control checks">
+        <label class="check"><input id="indirect" type="checkbox" checked> Include indirect uses</label>
+        <label class="check"><input id="by-track" type="checkbox"> Group core courses by track</label>
+        <label class="check"><input id="hide-unrelated" type="checkbox"> Hide unrelated courses</label>
+      </div>
+      <div class="control buttons">
+        <button type="button" id="browse" class="link-button">All concepts</button>
+        <button type="button" id="clear" class="link-button">Clear</button>
+      </div>
+    </form>
+
+    <section class="summary-bar" id="summary" aria-live="polite"></section>
+
+    <ul class="legend" aria-label="Legend">
+      <li><span class="badge TEACHES">Teaches</span> the course covers it</li>
+      <li><span class="badge APPLIES">Applies</span> uses it as a tool</li>
+      <li><span class="badge REQUIRES">Requires</span> expects you to know it</li>
+      <li><span class="badge INDIRECT">Indirect</span> uses methods built on it</li>
+      <li><span class="legend-card unrelated">Grey</span> not related</li>
+    </ul>
+
+    <main class="board" id="board" aria-label="Courses by when you take them"></main>
+
+    <section class="detail" id="detail" hidden aria-live="polite"></section>
+
+    <footer class="page-footer">
+      Built from the CBS course catalogue's learning objectives, course content and prerequisites.
+      Links are found by matching phrases, so check “Why?” before relying on them.
+    </footer>
+  </div>
+
+  <script src="graph-data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
